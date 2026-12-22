@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
-use clap::Parser;
-use serde::Deserialize;
+use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -61,10 +61,21 @@ struct Cli {
     /// Shorthand for --since <date> --until <date+1day> (e.g. "today", "2026-02-20")
     #[arg(long)]
     date: Option<String>,
+
+    /// Output format (text for humans, jsonl for automation)
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Jsonl,
 }
 
 // ─── Data Structures ────────────────────────────────────────────────
 
+#[derive(Serialize)]
 struct IndexMatch {
     session_id: String,
     project_path: String,
@@ -76,12 +87,17 @@ struct IndexMatch {
     message_count: u64,
     matched_field: String,
     score: f64,
+    #[serde(rename = "transcript_path", serialize_with = "lossy_path")]
     session_file: Option<PathBuf>,
     custom_title: Option<String>,
+    /// Claude config dir the session resumes in
+    config_root: String,
     /// Set when the session lives outside the root `claude` reads by default
+    #[serde(skip)]
     config_dir: Option<PathBuf>,
 }
 
+#[derive(Serialize)]
 struct DeepMatch {
     session_id: String,
     project_path: String,
@@ -92,7 +108,18 @@ struct DeepMatch {
     first_prompt: Option<String>,
     custom_title: Option<String>,
     /// Set when the session lives outside the root `claude` reads by default
+    #[serde(skip)]
     config_dir: Option<PathBuf>,
+    /// Transcript holding the matched record
+    transcript_path: String,
+    /// Claude config dir the session resumes in (Claude Code hits only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_root: Option<String>,
+    /// OpenClaw sessions dir searched (OpenClaw hits only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions_root: Option<String>,
+    record_line: usize,
+    record_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +159,7 @@ struct OpenClawSessionMeta {
 }
 
 /// Obsidian search result
+#[derive(Serialize)]
 struct ObsidianMatch {
     file_path: PathBuf,
     file_name: String,
@@ -743,7 +771,7 @@ fn search_index(
                     } else {
                         entry.project_path.clone()
                     },
-                    first_prompt: truncate(&entry.first_prompt, MAX_SNIPPET_LEN),
+                    first_prompt: entry.first_prompt.clone(),
                     summary: entry.summary.clone(),
                     git_branch: entry.git_branch.clone(),
                     created: entry.created.clone(),
@@ -753,6 +781,7 @@ fn search_index(
                     score,
                     session_file: index_session_file(&index_path, &entry.session_id),
                     custom_title: None,
+                    config_root: config_root_for_projects(base),
                     config_dir: None,
                 });
             }
@@ -1001,15 +1030,33 @@ fn cached_custom_title(
 }
 
 /// Parse a single ripgrep output line: /path/to/file.jsonl:LINE_NUM:json_content
-fn parse_rg_line(line: &str) -> Option<(PathBuf, serde_json::Value)> {
+fn parse_rg_line(line: &str) -> Option<(PathBuf, usize, serde_json::Value)> {
     // Split on first two colons
     let first_colon = line.find(':')?;
     let path = PathBuf::from(&line[..first_colon]);
     let rest = &line[first_colon + 1..];
     let second_colon = rest.find(':')?;
+    let line_number = rest[..second_colon].parse().ok()?;
     let json_str = &rest[second_colon + 1..];
     let value = serde_json::from_str(json_str).ok()?;
-    Some((path, value))
+    Some((path, line_number, value))
+}
+
+fn config_root_for_projects(base: &Path) -> String {
+    base.parent().unwrap_or(base).to_string_lossy().into_owned()
+}
+
+fn record_uuid(record: &serde_json::Value) -> Option<String> {
+    record
+        .get("uuid")
+        .and_then(|value| value.as_str())
+        .map(String::from)
+}
+
+/// A path as a JSON string, lossily like the other path fields, so one
+/// non-UTF-8 name can't fail the whole row
+fn lossy_path<S: serde::Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    path.as_deref().map(Path::to_string_lossy).serialize(s)
 }
 
 /// Extract session ID from file path (OpenClaw: filename is session ID)
@@ -1257,7 +1304,7 @@ fn search_deep_claude_rust(
         };
         let reader = BufReader::new(file);
 
-        for line in reader.lines() {
+        for (line_index, line) in reader.lines().enumerate() {
             if owned_hits >= limit || (!owns_any && unowned_hits >= unowned_cap(limit)) {
                 break 'outer;
             }
@@ -1330,9 +1377,14 @@ fn search_deep_claude_rust(
                 snippet,
                 timestamp,
                 summary: index_entry.map(|e| e.summary.clone()),
-                first_prompt: index_entry.map(|e| truncate(&e.first_prompt, 120)),
+                first_prompt: index_entry.map(|e| e.first_prompt.clone()),
                 custom_title: cached_custom_title(&mut titles, &file_path),
                 config_dir: None,
+                transcript_path: file_path.to_string_lossy().into_owned(),
+                config_root: Some(config_root_for_projects(base)),
+                sessions_root: None,
+                record_line: line_index + 1,
+                record_uuid: record_uuid(&record),
             });
 
             *count += 1;
@@ -1372,7 +1424,7 @@ fn search_deep_openclaw_rust(
         let reader = BufReader::new(file);
         let session_id = session_id_from_path(&file_path);
 
-        for line in reader.lines() {
+        for (line_index, line) in reader.lines().enumerate() {
             if matches.len() >= limit {
                 break 'outer;
             }
@@ -1439,6 +1491,11 @@ fn search_deep_openclaw_rust(
                 first_prompt: None,
                 custom_title: None,
                 config_dir: None,
+                transcript_path: file_path.to_string_lossy().into_owned(),
+                config_root: None,
+                sessions_root: Some(base.to_string_lossy().into_owned()),
+                record_line: line_index + 1,
+                record_uuid: record_uuid(&record),
             });
 
             *count += 1;
@@ -1544,7 +1601,7 @@ fn search_deep_claude(
             break;
         }
 
-        let (path, record) = match parse_rg_line(line) {
+        let (path, record_line, record) = match parse_rg_line(line) {
             Some(r) => r,
             None => continue,
         };
@@ -1611,9 +1668,14 @@ fn search_deep_claude(
             snippet,
             timestamp,
             summary: index_entry.map(|e| e.summary.clone()),
-            first_prompt: index_entry.map(|e| truncate(&e.first_prompt, 120)),
+            first_prompt: index_entry.map(|e| e.first_prompt.clone()),
             custom_title: cached_custom_title(&mut titles, &path),
             config_dir: None,
+            transcript_path: path.to_string_lossy().into_owned(),
+            config_root: Some(config_root_for_projects(base)),
+            sessions_root: None,
+            record_line,
+            record_uuid: record_uuid(&record),
         });
 
         *count += 1;
@@ -1686,7 +1748,7 @@ fn search_deep_openclaw(
             break;
         }
 
-        let (path, record) = match parse_rg_line(line) {
+        let (path, record_line, record) = match parse_rg_line(line) {
             Some(r) => r,
             None => continue,
         };
@@ -1752,6 +1814,11 @@ fn search_deep_openclaw(
             first_prompt: None,
             custom_title: None,
             config_dir: None,
+            transcript_path: path.to_string_lossy().into_owned(),
+            config_root: None,
+            sessions_root: Some(base.to_string_lossy().into_owned()),
+            record_line,
+            record_uuid: record_uuid(&record),
         });
 
         *count += 1;
@@ -2026,6 +2093,36 @@ fn print_index_results(matches: &[IndexMatch], query: &str, limit: usize) {
     println!("{sep}\n");
 }
 
+/// One `--format jsonl` row: a result's fields plus `kind`, the mode that
+/// produced it, which tells a consumer which fields to expect
+#[derive(Serialize)]
+struct JsonlRow<'a, T> {
+    kind: &'static str,
+    #[serde(flatten)]
+    result: &'a T,
+}
+
+fn print_jsonl<T: Serialize>(kind: &'static str, matches: &[T], limit: usize) {
+    let mut out = std::io::stdout().lock();
+    for result in matches.iter().take(limit) {
+        let line = match serde_json::to_string(&JsonlRow { kind, result }) {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("ERROR: failed to serialize search result: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+            // The reader closed the pipe (`| head -1`): it has what it wanted
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            eprintln!("ERROR: failed to write search result: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_deep_results(matches: &[DeepMatch], query: &str, limit: usize, is_openclaw: bool) {
     let total = matches.len();
     let displayed = &matches[..total.min(limit)];
@@ -2063,8 +2160,14 @@ fn print_deep_results(matches: &[DeepMatch], query: &str, limit: usize, is_openc
             .summary
             .as_deref()
             .filter(|s| !s.is_empty())
-            .or(m.first_prompt.as_deref().filter(|s| !s.is_empty()))
-            .unwrap_or("(no summary)");
+            .map(String::from)
+            .or_else(|| {
+                m.first_prompt
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|p| truncate(p, 120))
+            })
+            .unwrap_or_else(|| "(no summary)".to_string());
 
         println!("  [{}] [{}] {}", i + 1, role, label);
         if let Some(ref title) = m.custom_title {
@@ -2164,7 +2267,11 @@ fn main() {
         }
 
         let matches = search_obsidian(&query, cli.limit, vault_path);
-        print_obsidian_results(&matches, &query, cli.limit, vault_path);
+        if matches!(cli.format, OutputFormat::Jsonl) {
+            print_jsonl("obsidian", &matches, cli.limit);
+        } else {
+            print_obsidian_results(&matches, &query, cli.limit, vault_path);
+        }
     } else if cli.openclaw {
         // OpenClaw mode
         let base = openclaw_sessions_dir(&cli.agent);
@@ -2183,7 +2290,11 @@ fn main() {
         }
 
         let matches = search_deep_openclaw(&query, cli.limit, &base, &date_range);
-        print_deep_results(&matches, &query, cli.limit, true);
+        if matches!(cli.format, OutputFormat::Jsonl) {
+            print_jsonl("openclaw", &matches, cli.limit);
+        } else {
+            print_deep_results(&matches, &query, cli.limit, true);
+        }
     } else {
         // Claude Code mode. Transcripts are split across config roots
         // (~/.claude, ~/.claude-work, ...), so every root is searched and the
@@ -2245,6 +2356,7 @@ fn main() {
                 &owners,
                 |m, _, owner| {
                     m.config_dir.clone_from(&resume_dirs[owner]);
+                    m.config_root = Some(config_root_for_projects(&bases[owner]));
                 },
             ) {
                 match owners.get(&hit.session_id) {
@@ -2278,7 +2390,11 @@ fn main() {
                     break;
                 }
             }
-            print_deep_results(&matches, &query, cli.limit, false);
+            if matches!(cli.format, OutputFormat::Jsonl) {
+                print_jsonl("deep", &matches, cli.limit);
+            } else {
+                print_deep_results(&matches, &query, cli.limit, false);
+            }
         } else {
             let mut merged = Vec::new();
             for (root, base) in bases.iter().enumerate() {
@@ -2303,6 +2419,7 @@ fn main() {
                 &owners,
                 |m, root, owner| {
                     m.config_dir.clone_from(&resume_dirs[owner]);
+                    m.config_root = config_root_for_projects(&bases[owner]);
                     // Read the custom title from the owner's transcript
                     if owner != root
                         && let Some(file) = &m.session_file
@@ -2317,11 +2434,17 @@ fn main() {
             .collect();
             // Titles live in the transcripts, so only read them for displayed results
             for m in matches.iter_mut().take(cli.limit) {
+                // An index can list a session whose transcript is gone
+                m.session_file = m.session_file.take().filter(|path| path.is_file());
                 if let Some(path) = &m.session_file {
                     m.custom_title = read_custom_title(path);
                 }
             }
-            print_index_results(&matches, &query, cli.limit);
+            if matches!(cli.format, OutputFormat::Jsonl) {
+                print_jsonl("index", &matches, cli.limit);
+            } else {
+                print_index_results(&matches, &query, cli.limit);
+            }
         }
     }
 }
