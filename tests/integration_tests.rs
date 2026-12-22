@@ -1099,7 +1099,17 @@ mod jsonl_output {
         let output = child.wait_with_output().expect("wait");
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
+        // Without ripgrep the fallback warning is expected; nothing else is
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let unexpected: Vec<&str> = stderr
+            .lines()
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.contains("ripgrep (rg) not found")
+                    && !line.contains("Install ripgrep")
+            })
+            .collect();
+        assert!(unexpected.is_empty(), "{output:?}");
     }
 }
 
