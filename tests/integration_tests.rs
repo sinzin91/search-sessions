@@ -389,6 +389,29 @@ mod multi_config_root {
         );
     }
 
+    /// Claude Code names a project dir after its path with every
+    /// non-alphanumeric char replaced by '-', so a filter typed as a path or
+    /// a name like `my_app` or `.claude` has to be encoded the same way.
+    #[test]
+    fn deep_project_filter_accepts_paths_and_names_with_punctuation() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = home.path().join(".claude");
+        let app = "11111111-1111-1111-1111-111111111111";
+        let config = "22222222-2222-2222-2222-222222222222";
+        write_session(&root, "-home-user-my-app", app, "zebrafish in the app");
+        write_session(&root, "-home-user--claude", config, "zebrafish in config");
+
+        for (filter, wanted, other) in [
+            ("my_app", app, config),
+            ("/home/user/my_app", app, config),
+            (".claude", config, app),
+        ] {
+            let stdout = search(home.path(), &["zebrafish", "--deep", "--project", filter]);
+            assert_eq!(hits_for(&stdout, wanted), 1, "{filter}: {stdout}");
+            assert_eq!(hits_for(&stdout, other), 0, "{filter}: {stdout}");
+        }
+    }
+
     #[test]
     fn project_filter_searches_every_matching_worktree_dir() {
         ensure_binary_built();
