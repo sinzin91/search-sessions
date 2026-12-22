@@ -788,7 +788,9 @@ fn resolve_search_paths(base: &Path, project_filter: Option<&str>) -> Vec<PathBu
         return vec![base.to_path_buf()];
     };
 
-    let filter_lower = filter.to_lowercase();
+    // Dir names are encoded paths, so encode the filter too: `my_app`, `.claude`
+    // and `/home/user/my_app` would otherwise never match.
+    let filter_lower = encode_project_folder(filter).to_lowercase();
     let mut paths: Vec<PathBuf> = match fs::read_dir(base) {
         Ok(entries) => entries
             .flatten()
@@ -797,7 +799,11 @@ fn resolve_search_paths(base: &Path, project_filter: Option<&str>) -> Vec<PathBu
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.to_lowercase().contains(&filter_lower))
+                    .is_some_and(|name| {
+                        encode_project_folder(name)
+                            .to_lowercase()
+                            .contains(&filter_lower)
+                    })
             })
             .collect(),
         Err(_) => Vec::new(),
